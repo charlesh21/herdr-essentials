@@ -6,7 +6,7 @@
 // (Settings → Look) the tabs wrap onto more lines and the bar grows to fit.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, props } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, props, nextCommand } from "herdr";
 import { opened, neighbour, moved, cycled, trimmed, others } from "./open.js";
 import TabMenu, { DO } from "./menu.js";
 
@@ -54,6 +54,15 @@ export default class Tabs extends View {
     try { this.open = JSON.parse(localStorage.getItem("open") ?? "null"); } catch { this.open = null; }
     if (!Array.isArray(this.open)) this.open = null;
     this.bar = [];
+    // keys.json can bind "k-tabs.next" / "k-tabs.prev": the next / previous tab on the bar, like the wheel.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "next") this.cycle(1);
+        else if (command === "prev") this.cycle(-1);
+        cx.notify();
+      }
+    });
   }
 
   setOpen(list) {
