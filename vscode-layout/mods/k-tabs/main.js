@@ -6,7 +6,7 @@
 // (Settings → Look) the tabs wrap onto more lines and the bar grows to fit.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, props } from "herdr";
+import { spaces, panes, terminals, run, openOverlay, theme, window, shared, layout, settings, props, nextCommand } from "herdr";
 import { opened, neighbour, moved, cycled, trimmed, others } from "./open.js";
 import TabMenu, { DO } from "./menu.js";
 
@@ -35,6 +35,27 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
+// Context and plan usage an agent reported (Claude Code's statusLine writes the labels:
+// tools/statusline/herdr-statusline.sh). null when it reported none.
+function usageOf(term) {
+  const l = term?.labels ?? {};
+  const num = (v) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)));
+  const ctx = num(l["herdr.ctx"]), u5 = num(l["herdr.usage5h"]), u7 = num(l["herdr.usage7d"]);
+  if (ctx === null && u5 === null) return null;
+  let reset = null;
+  const r = l["herdr.reset5h"];
+  if (r) {
+    const d = /^\d+(\.\d+)?$/.test(r) ? new Date(Number(r) * (Number(r) < 1e12 ? 1000 : 1)) : new Date(r);
+    if (!Number.isNaN(d.getTime())) reset = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+  const tip = [
+    ctx !== null && `Context ${ctx}%`,
+    u5 !== null && `5h usage ${u5}%${reset ? ` (resets ${reset})` : ""}`,
+    u7 !== null && `7d usage ${u7}%`,
+  ].filter(Boolean).join(" \u00b7 ");
+  return { ctx, u5, u7, tip };
+}
+
 // The bar's height with one line of tabs (the layout's own).
 const LINE = 42;
 
@@ -54,6 +75,15 @@ export default class Tabs extends View {
     try { this.open = JSON.parse(localStorage.getItem("open") ?? "null"); } catch { this.open = null; }
     if (!Array.isArray(this.open)) this.open = null;
     this.bar = [];
+    // keys.json can bind "k-tabs.next" / "k-tabs.prev": the next / previous tab on the bar, like the wheel.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "next") this.cycle(1);
+        else if (command === "prev") this.cycle(-1);
+        cx.notify();
+      }
+    });
   }
 
   setOpen(list) {
@@ -199,6 +229,10 @@ export default class Tabs extends View {
       const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
+      const use = program?.agent ? usageOf(terminals().find(x => x.address === lead.terminal)) : null;
+      // Dim until it gets full: context from 70%, plan usage from 80%.
+      const tone = (v, from) => (v >= from ? t.blocked : t.dim);
+      const where = entry.space.machine ? `${entry.space.machine} \u00b7 ${entry.space.name}` : entry.space.name;
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active && !multi, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
@@ -214,11 +248,16 @@ export default class Tabs extends View {
         })
         .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); this.close(c.id); cx.notify(); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "k-tabs", kind: "popup", width: 250, height: 260, props: { kMenu: true, target: { id: c.id, space: entry.space.id, count: shown.length } } }); })
-        .tooltip(entry.space.machine ? `${entry.space.machine} · ${entry.space.name}` : entry.space.name)
+        .tooltip(use ? `${where} \u2014 ${use.tip}` : where)
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
         // Tabs of several spaces on the bar: say whose each one is.
         .when(several, el => el.child(div().max_w(90).truncate().text_size(11).child(entry.space.name)))
+        // Agent tabs: how full its context is; the shown one also the plan's 5-hour usage (the whole
+        // account's, the same on every tab). Tooltip: 7-day and reset.
+        .when(Boolean(use), el => el.child(h_flex().flex_none().gap(4).text_size(11)
+          .when(use.ctx !== null, x => x.child(div().text_color(tone(use.ctx, 70)).child(`ctx ${use.ctx}%`)))
+          .when(on && use.u5 !== null, x => x.child(div().text_color(tone(use.u5, 80)).child(`5h ${use.u5}%`)))))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         // × on the shown tab and on the one under the pointer; the others keep its room, so tabs don't shift.
